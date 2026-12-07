@@ -590,6 +590,19 @@ function flattenRecursiveToolSchemas(payload, protocol, options) {
 // not be silently rewritten.
 const STRICT_FUNCTION_CALL_ARGUMENT_PROVIDER_IDS = new Set(["meta"]);
 
+function isOpenCodeGoMuse13Contributor(provider, model) {
+  return provider?.id === "opencode-go-responses" &&
+    model?.upstreamModel === "muse-spark-1.3-contributor";
+}
+
+function stripUnsupportedMuseOutputEncryptedContent(payload) {
+  if (!Array.isArray(payload.include)) return;
+  const include = payload.include.filter((item) => item !== "output.encrypted_content");
+  if (include.length === payload.include.length) return;
+  if (include.length) payload.include = include;
+  else delete payload.include;
+}
+
 function repairEmptyFunctionCallArguments(payload) {
   if (!Array.isArray(payload.input)) return;
   let repaired = 0;
@@ -1104,6 +1117,13 @@ function normalizeBody(buffer, contentType, route) {
       delete payload.thinking;
     }
     payload = normalizeOpenAIRequest(payload);
+    // Codex includes this field in some Responses requests, but OpenCode Go's
+    // Responses endpoint rejects it. The same endpoint accepts
+    // reasoning.encrypted_content, so remove only the unsupported output
+    // field and only for Muse Spark 1.3 Contributor.
+    if (isOpenCodeGoMuse13Contributor(provider, model)) {
+      stripUnsupportedMuseOutputEncryptedContent(payload);
+    }
     payload = normalizeAzureOpenAIResponsesRequest(payload, { providerId: model.provider, route });
     if (usesDeepSeekResponses(model) && payload.reasoning.effort !== "none" &&
       (payload.tool_choice === "required" || (payload.tool_choice?.type === "function" &&
@@ -1270,7 +1290,10 @@ function normalizeBody(buffer, contentType, route) {
   if (provider.id === "gemini-api") {
     inlineGeminiToolSchemaRefs(payload);
   }
-  if (STRICT_FUNCTION_CALL_ARGUMENT_PROVIDER_IDS.has(provider.id)) {
+  if (
+    STRICT_FUNCTION_CALL_ARGUMENT_PROVIDER_IDS.has(provider.id) ||
+    isOpenCodeGoMuse13Contributor(provider, model)
+  ) {
     repairEmptyFunctionCallArguments(payload);
   }
   // Deliberately its own statement rather than a branch of the profile chain
@@ -1732,6 +1755,10 @@ async function relayUpstreamResponse(
   const flatToNative = (responsesStream || responsesJson) && !usesDeepSeekResponses(normalized.model)
     ? buildNamespaceLookupsFromTools(normalized.payload?.tools)
     : new Map();
+  const normalizeEmptyFunctionCallArguments = isOpenCodeGoMuse13Contributor(
+    normalized.provider,
+    normalized.model,
+  );
   
   const transform = [
     // Contract models: remember the reasoning this turn streams so a later
@@ -1745,6 +1772,7 @@ async function relayUpstreamResponse(
     responsesStream
       ? createResponsesStreamTransform(flatToNative, {
           pinResponseId: normalized.provider.authProfile === "github-copilot",
+          normalizeEmptyFunctionCallArguments,
           // Not gated on QUIET: this is the only place the reason is ever
           // written down. The gateway relays the frame as a bare "in-stream
           // error", so without this line a refused stream cannot be diagnosed
@@ -1755,7 +1783,9 @@ async function relayUpstreamResponse(
           ),
         })
       : undefined,
-    responsesJson ? createResponsesJsonTransform(flatToNative) : undefined,
+    responsesJson
+      ? createResponsesJsonTransform(flatToNative, { normalizeEmptyFunctionCallArguments })
+      : undefined,
     zaiCacheUsageTransform(normalized.provider.id, upstreamContentType),
   ].filter(Boolean);
   const denylist = transform.length
